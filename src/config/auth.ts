@@ -23,7 +23,20 @@ export const auth = betterAuth({
 
   baseURL,
 
+  trustedOrigins: ["http://localhost:3000"],
+
   emailAndPassword: {
     enabled: true,
+  },
+
+  user: {
+    additionalFields: {
+      role: {
+        type: ["buyer", "seller", "admin"],
+        required: false,
+        defaultValue: "buyer",
+        input: false,
+      },
+    },
   },
 });
