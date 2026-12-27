@@ -1,30 +1,47 @@
 
-import express from "express";
-import cors from "cors";
 import dotenv from "dotenv";
+import dns from "node:dns";
 
 dotenv.config();
 
-const app = express();
-const PORT = process.env.PORT || 5000;
+// Use public DNS servers for MongoDB Atlas SRV lookups.
+dns.setServers(["1.1.1.1", "8.8.8.8"]);
 
-app.use(cors());
-app.use(express.json());
+async function startServer(): Promise<void> {
+  const { default: express } = await import("express");
+  const { default: cors } = await import("cors");
+  const databaseModule = await import("./config/database.js");
 
-app.get("/", (_req, res) => {
-  res.status(200).json({
-    success: true,
-    message: "Welcome to Bechedaw API!",
+  const app = express();
+  const PORT = Number(process.env.PORT) || 5000;
+
+  app.use(cors());
+  app.use(express.json());
+
+  app.get("/", (_req, res) => {
+    res.status(200).json({
+      success: true,
+      message: "Welcome to Bechedaw API!",
+    });
   });
-});
 
-app.get("/api/health", (_req, res) => {
-  res.status(200).json({
-    success: true,
-    message: "Bechedaw server is healthy.",
+  app.get("/api/health", (_req, res) => {
+    res.status(200).json({
+      success: true,
+      message: "Bechedaw server is healthy.",
+    });
   });
-});
 
-app.listen(PORT, () => {
-  console.log(`Bechedaw server running on port ${PORT}`);
-});
+  try {
+    await databaseModule.connectDB();
+
+    app.listen(PORT, () => {
+      console.log(`Bechedaw server running on port ${PORT}`);
+    });
+  } catch (error) {
+    console.error("Failed to start Bechedaw server:", error);
+    process.exit(1);
+  }
+}
+
+void startServer();
