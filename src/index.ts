@@ -35,10 +35,18 @@ async function startServer(): Promise<void> {
     const { ensureSellerApplicationIndexes } = await import(
       "./services/seller-application.service.js"
     );
+    const { createListingRouter } = await import("./routes/listing.routes.js");
+    const { ensureListingIndexes } = await import(
+      "./services/listing.service.js"
+    );
 
     // Required for the unique partial index that blocks duplicate pending
     // applications. A throw here aborts startup (see the catch below).
     await ensureSellerApplicationIndexes();
+
+    // Required for the browse/moderation indexes behind the listing API.
+    // A throw here also aborts startup.
+    await ensureListingIndexes();
 
     // Better Auth must be mounted before express.json().
     app.all("/api/auth/*splat", toNodeHandler(auth));
@@ -64,6 +72,10 @@ async function startServer(): Promise<void> {
 
     // Seller applications: applicants submit/track, admins review.
     app.use("/api/seller-applications", createSellerApplicationRouter(auth));
+
+    // Listings: sellers manage their own, admins moderate, public browses
+    // approved only.
+    app.use("/api/listings", createListingRouter(auth));
 
     app.listen(PORT, () => {
       console.log(`Bechedaw server running on port ${PORT}`);
