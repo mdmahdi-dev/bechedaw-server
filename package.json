@@ -1,10 +1,9 @@
-
 {
   "name": "bechedaw-server",
   "version": "1.0.0",
   "description": "Bechedaw Community Buy & Sell Marketplace API",
   "main": "dist/index.js",
-  "type": "commonjs",
+  "type": "module",
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "build": "tsc",
@@ -14,10 +13,12 @@
   "author": "",
   "license": "ISC",
   "dependencies": {
+    "@better-auth/mongo-adapter": "^1.7.32",
+    "better-auth": "^1.7.32",
     "cors": "^2.8.6",
     "dotenv": "^18.0.10",
     "express": "^5.3.0",
-    "mongodb": "^8.0.0"
+    "mongodb": "^7.10.1"
   },
   "devDependencies": {
     "@types/cors": "^2.8.19",

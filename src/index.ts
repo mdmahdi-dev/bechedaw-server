@@ -28,6 +28,17 @@ async function startServer(): Promise<void> {
 
     const { auth } = await import("./config/auth.js");
     const { toNodeHandler } = await import("better-auth/node");
+    const { createUserRouter } = await import("./routes/user.routes.js");
+    const { createSellerApplicationRouter } = await import(
+      "./routes/seller-application.routes.js"
+    );
+    const { ensureSellerApplicationIndexes } = await import(
+      "./services/seller-application.service.js"
+    );
+
+    // Required for the unique partial index that blocks duplicate pending
+    // applications. A throw here aborts startup (see the catch below).
+    await ensureSellerApplicationIndexes();
 
     // Better Auth must be mounted before express.json().
     app.all("/api/auth/*splat", toNodeHandler(auth));
@@ -47,6 +58,12 @@ async function startServer(): Promise<void> {
         message: "Bechedaw server is healthy.",
       });
     });
+
+    // Authenticated user routes (e.g. GET /api/users/me).
+    app.use("/api/users", createUserRouter(auth));
+
+    // Seller applications: applicants submit/track, admins review.
+    app.use("/api/seller-applications", createSellerApplicationRouter(auth));
 
     app.listen(PORT, () => {
       console.log(`Bechedaw server running on port ${PORT}`);
