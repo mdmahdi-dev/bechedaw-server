@@ -38,6 +38,16 @@ export const LISTING_CONDITIONS = [
 
 export type ListingCondition = (typeof LISTING_CONDITIONS)[number];
 
+/** Sort orders supported by the public browse endpoint. */
+export const LISTING_SORTS = [
+  "newest",
+  "oldest",
+  "price_asc",
+  "price_desc",
+] as const;
+
+export type ListingSort = (typeof LISTING_SORTS)[number];
+
 /**
  * Document as stored in the `listing` collection.
  *
@@ -101,7 +111,15 @@ export type ListingListQuery = {
 
 /** Parsed, bounded query parameters for the public approved-only browse. */
 export type ListingBrowseQuery = {
+  /** Validated search text; split into terms matched against title OR description. */
+  search: string | null;
   category: ListingCategory | null;
+  condition: ListingCondition | null;
+  minPrice: number | null;
+  maxPrice: number | null;
+  /** Raw location text; matched case-insensitively as a substring. */
+  location: string | null;
+  sort: ListingSort;
   limit: number;
   skip: number;
 };

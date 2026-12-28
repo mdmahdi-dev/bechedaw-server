@@ -1,10 +1,11 @@
 import { ObjectId } from "mongodb";
-import type { Collection, Filter, IndexDescription } from "mongodb";
+import type { Collection, Filter, IndexDescription, Sort } from "mongodb";
 import { getDB } from "../config/database.js";
 import type { AuthSession } from "../types/express.js";
 import {
   LISTING_CATEGORIES,
   LISTING_CONDITIONS,
+  LISTING_SORTS,
   LISTING_STATUSES,
   type CreateListingInput,
   type Listing,
@@ -12,6 +13,7 @@ import {
   type ListingCategory,
   type ListingDocument,
   type ListingListQuery,
+  type ListingSort,
   type ListingStatus,
   type UpdateListingInput,
 } from "../types/listing.js";
@@ -27,6 +29,8 @@ const MAX_SKIP = 100_000;
 const MAX_PRICE = 1_000_000_000;
 const MAX_IMAGES = 10;
 const MAX_IMAGE_URL_LENGTH = 2048;
+const MAX_SEARCH_LENGTH = 200;
+const MAX_SEARCH_TERMS = 8;
 
 /** Body keys a seller may change. Everything else (`sellerId`, `status`, `review*`) is never read. */
 const UPDATABLE_FIELDS = [
@@ -74,7 +78,27 @@ const LISTING_INDEXES: IndexDescription[] = [
     name: "ix_listing_category_status_createdAt",
     key: { category: 1, status: 1, createdAt: -1 },
   },
+  {
+    // Serves the public price sorts: with `status` fixed to `approved`
+    // (equality on the prefix), MongoDB can walk this index forwards for
+    // price_asc and backwards for price_desc instead of blocking-sorting.
+    name: "ix_listing_status_price",
+    key: { status: 1, price: 1 },
+  },
 ];
+
+/**
+ * Sort orders for the public browse. Each maps directly onto an index:
+ * newest/oldest ride `ix_listing_status_createdAt`, price_asc/price_desc
+ * ride `ix_listing_status_price` (direction flips are allowed because
+ * `status` is always an equality filter).
+ */
+const SORT_SPECS: Record<ListingSort, Sort> = {
+  newest: { createdAt: -1 },
+  oldest: { createdAt: 1 },
+  price_asc: { price: 1 },
+  price_desc: { price: -1 },
+};
 
 /* ------------------------------------------------------------------ *
  * Collection + index setup
@@ -295,6 +319,89 @@ function parseNonNegativeInt(
 }
 
 /**
+ * `limit` is 1..100 — `0` is rejected because MongoDB reads `.limit(0)` as
+ * "no limit", which would turn pagination into an unbounded scan.
+ */
+function parseLimit(value: unknown): number {
+  if (value === undefined || value === "") {
+    return DEFAULT_LIMIT;
+  }
+  if (typeof value !== "string" || !/^\d+$/.test(value)) {
+    throw new ListingError(400, "limit must be a positive integer.");
+  }
+  const parsed = Number.parseInt(value, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_LIMIT) {
+    throw new ListingError(400, `limit must be between 1 and ${MAX_LIMIT}.`);
+  }
+  return parsed;
+}
+
+/** Escapes regex metacharacters so user input is always matched literally. */
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** Validates the free-text search term: trimmed, bounded, whitespace-collapsed. */
+function parseSearchTerm(value: unknown): string | null {
+  if (value === undefined || value === null || value === "") {
+    return null;
+  }
+  if (typeof value !== "string") {
+    throw new ListingError(400, "search must be a string.");
+  }
+  const collapsed = value.trim().replace(/\s+/g, " ");
+  if (collapsed.length === 0) {
+    return null;
+  }
+  if (collapsed.length > MAX_SEARCH_LENGTH) {
+    throw new ListingError(
+      400,
+      `search must be at most ${MAX_SEARCH_LENGTH} characters.`
+    );
+  }
+  if (collapsed.split(" ").length > MAX_SEARCH_TERMS) {
+    throw new ListingError(
+      400,
+      `search must contain at most ${MAX_SEARCH_TERMS} terms.`
+    );
+  }
+  return collapsed;
+}
+
+/** Optional price bound for the browse: non-negative, capped, cents-rounded. */
+function parseOptionalPrice(value: unknown, label: string): number | null {
+  if (value === undefined || value === null || value === "") {
+    return null;
+  }
+  if (typeof value !== "string" || !/^\d+(\.\d+)?$/.test(value)) {
+    throw new ListingError(400, `${label} must be a non-negative number.`);
+  }
+  const rounded = Math.round(Number(value) * 100) / 100;
+  if (rounded > MAX_PRICE) {
+    throw new ListingError(400, `${label} must be at most 1000000000.`);
+  }
+  return rounded;
+}
+
+/** Optional location filter: raw text, later matched as an escaped substring. */
+function parseLocationFilter(value: unknown): string | null {
+  if (value === undefined || value === null || value === "") {
+    return null;
+  }
+  if (typeof value !== "string") {
+    throw new ListingError(400, "location must be a string.");
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  if (trimmed.length > 200) {
+    throw new ListingError(400, "location must be at most 200 characters.");
+  }
+  return trimmed;
+}
+
+/**
  * Builds the insert payload from an explicit whitelist. Unknown keys in the
  * body (`sellerId`, `status`, `reviewedBy`, `_id`, …) simply never get read.
  */
@@ -399,7 +506,7 @@ function parseMineQuery(query: unknown): ListingListQuery {
 
   return {
     status,
-    limit: parseNonNegativeInt(source.limit, "limit", DEFAULT_LIMIT, MAX_LIMIT),
+    limit: parseLimit(source.limit),
     skip: parseNonNegativeInt(source.skip, "skip", 0, MAX_SKIP),
   };
 }
@@ -424,27 +531,55 @@ function parseAdminQuery(query: unknown): {
 
   return {
     status,
-    limit: parseNonNegativeInt(source.limit, "limit", DEFAULT_LIMIT, MAX_LIMIT),
+    limit: parseLimit(source.limit),
     skip: parseNonNegativeInt(source.skip, "skip", 0, MAX_SKIP),
   };
 }
 
 /**
- * Public browse query. Note that `status` is deliberately never read here —
- * the public filter is hard-coded to `approved` in `listPublic`.
+ * Public browse query: search, filters, sort and pagination.
+ *
+ * Note that `status` is deliberately never read here — the public filter is
+ * hard-coded to `approved` in `listPublic`, so no query parameter can widen
+ * it. An empty query value means "not specified".
  */
 function parseBrowseQuery(query: unknown): ListingBrowseQuery {
   const source = isRecord(query) ? query : {};
 
-  const category = optionalEnumValue(
-    source.category,
-    LISTING_CATEGORIES,
-    "category"
-  ) ?? null;
+  const category =
+    optionalEnumValue(
+      source.category === "" ? undefined : source.category,
+      LISTING_CATEGORIES,
+      "category"
+    ) ?? null;
+  const condition =
+    optionalEnumValue(
+      source.condition === "" ? undefined : source.condition,
+      LISTING_CONDITIONS,
+      "condition"
+    ) ?? null;
+  const sort =
+    optionalEnumValue(
+      source.sort === "" ? undefined : source.sort,
+      LISTING_SORTS,
+      "sort"
+    ) ?? "newest";
+
+  const minPrice = parseOptionalPrice(source.minPrice, "minPrice");
+  const maxPrice = parseOptionalPrice(source.maxPrice, "maxPrice");
+  if (minPrice !== null && maxPrice !== null && minPrice > maxPrice) {
+    throw new ListingError(400, "minPrice must not be greater than maxPrice.");
+  }
 
   return {
+    search: parseSearchTerm(source.search),
     category,
-    limit: parseNonNegativeInt(source.limit, "limit", DEFAULT_LIMIT, MAX_LIMIT),
+    condition,
+    minPrice,
+    maxPrice,
+    location: parseLocationFilter(source.location),
+    sort,
+    limit: parseLimit(source.limit),
     skip: parseNonNegativeInt(source.skip, "skip", 0, MAX_SKIP),
   };
 }
@@ -619,21 +754,71 @@ export async function deleteListing(
  * ------------------------------------------------------------------ */
 
 /**
+ * Every search term must appear in the title or the description — AND
+ * across terms, OR across the two fields. Terms are regex-escaped literals,
+ * so user input can never inject a pattern or trigger catastrophic
+ * backtracking.
+ */
+function buildSearchClauses(search: string): Filter<ListingDocument>[] {
+  return search
+    .split(" ")
+    .filter((term) => term.length > 0)
+    .map((term) => {
+      const pattern = new RegExp(escapeRegExp(term), "i");
+      const clause: Filter<ListingDocument> = {
+        $or: [{ title: pattern }, { description: pattern }],
+      };
+      return clause;
+    });
+}
+
+/**
  * Public catalog: approved listings only. The status filter is hard-coded
  * here — no query parameter can widen it — and the admin review trail is
  * stripped from the payload.
+ *
+ * Supports free-text search across title and description, category,
+ * condition and location filters, a min/max price range, the four sort
+ * orders and bounded `limit`/`skip` pagination.
  */
 export async function listPublic(query: unknown): Promise<Listing[]> {
-  const { category, limit, skip } = parseBrowseQuery(query);
+  const {
+    search,
+    category,
+    condition,
+    minPrice,
+    maxPrice,
+    location,
+    sort,
+    limit,
+    skip,
+  } = parseBrowseQuery(query);
 
   const filter: Filter<ListingDocument> = { status: "approved" };
   if (category !== null) {
     filter.category = category;
   }
+  if (condition !== null) {
+    filter.condition = condition;
+  }
+  if (minPrice !== null && maxPrice !== null) {
+    filter.price = { $gte: minPrice, $lte: maxPrice };
+  } else if (minPrice !== null) {
+    filter.price = { $gte: minPrice };
+  } else if (maxPrice !== null) {
+    filter.price = { $lte: maxPrice };
+  }
+  if (location !== null) {
+    // Case-insensitive substring match on the escaped literal.
+    filter.location = new RegExp(escapeRegExp(location), "i");
+  }
+  if (search !== null) {
+    filter.$and = buildSearchClauses(search);
+  }
 
   const documents = await getCollection()
     .find(filter)
-    .sort({ createdAt: -1 })
+    .sort(SORT_SPECS[sort])
     .skip(skip)
     .limit(limit)
     .toArray();

@@ -103,8 +103,10 @@ export function createListingRouter(authInstance: typeof auth): Router {
 
   /* ---------------- Public (approved only) ---------------- */
 
-  // Browse: `?category=&limit=&skip=`. The `approved` filter is hard-coded
-  // in the service, so no query parameter can widen it.
+  // Browse: `?search=&category=&condition=&minPrice=&maxPrice=&location=`
+  //         `&sort=newest|oldest|price_asc|price_desc&limit=&skip=`.
+  // The `approved` filter is hard-coded in the service, so no query
+  // parameter can widen it.
   router.get(
     "/",
     asyncRoute(async (req, res) => {
