@@ -29,6 +29,7 @@ async function startServer(): Promise<void> {
     const { auth } = await import("./config/auth.js");
     const { toNodeHandler } = await import("better-auth/node");
     const { createUserRouter } = await import("./routes/user.routes.js");
+    const { createAdminRouter } = await import("./routes/admin.routes.js");
     const { createSellerApplicationRouter } = await import(
       "./routes/seller-application.routes.js"
     );
@@ -69,6 +70,9 @@ async function startServer(): Promise<void> {
 
     // Authenticated user routes (e.g. GET /api/users/me).
     app.use("/api/users", createUserRouter(auth));
+
+    // Admin-only dashboard statistics (GET /api/admin/stats).
+    app.use("/api/admin", createAdminRouter(auth));
 
     // Seller applications: applicants submit/track, admins review.
     app.use("/api/seller-applications", createSellerApplicationRouter(auth));
