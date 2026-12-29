@@ -10,7 +10,6 @@ import {
   type CreateListingInput,
   type Listing,
   type ListingBrowseQuery,
-  type ListingCategory,
   type ListingDocument,
   type ListingListQuery,
   type ListingSort,
@@ -31,17 +30,6 @@ const MAX_IMAGES = 10;
 const MAX_IMAGE_URL_LENGTH = 2048;
 const MAX_SEARCH_LENGTH = 200;
 const MAX_SEARCH_TERMS = 8;
-
-/** Body keys a seller may change. Everything else (`sellerId`, `status`, `review*`) is never read. */
-const UPDATABLE_FIELDS = [
-  "title",
-  "description",
-  "category",
-  "price",
-  "condition",
-  "location",
-  "images",
-] as const;
 
 /**
  * Error that already knows the HTTP status the route should answer with.
@@ -138,7 +126,8 @@ export async function ensureListingIndexes(): Promise<void> {
     const reason = error instanceof Error ? error.message : String(error);
     throw new Error(
       `Unable to create required indexes on "${LISTING_COLLECTION}": ${reason}. ` +
-        "Startup aborted so listing browse and moderation cannot degrade silently."
+        "Startup aborted so listing browse and moderation cannot degrade silently.",
+      { cause: error }
     );
   }
 

@@ -101,7 +101,8 @@ export async function ensureSellerApplicationIndexes(): Promise<void> {
     const reason = error instanceof Error ? error.message : String(error);
     throw new Error(
       `Unable to create required indexes on "${APPLICATION_COLLECTION}": ${reason}. ` +
-        "Startup aborted so duplicate pending applications cannot occur."
+        "Startup aborted so duplicate pending applications cannot occur.",
+      { cause: error }
     );
   }
 

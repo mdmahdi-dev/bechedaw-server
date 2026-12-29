@@ -40,6 +40,9 @@ async function startServer(): Promise<void> {
     const { ensureListingIndexes } = await import(
       "./services/listing.service.js"
     );
+    const { createAssistantRouter } = await import(
+      "./routes/assistant.routes.js"
+    );
 
     // Required for the unique partial index that blocks duplicate pending
     // applications. A throw here aborts startup (see the catch below).
@@ -51,6 +54,13 @@ async function startServer(): Promise<void> {
 
     // Better Auth must be mounted before express.json().
     app.all("/api/auth/*splat", toNodeHandler(auth));
+
+    // The AI assistant is mounted before the app-level express.json() so it
+    // owns its body parsing: malformed or oversized JSON then fails inside
+    // the router and is answered with this API's JSON error contract rather
+    // than Express' default HTML error page (which can leak stack traces).
+    // It is a public, rate-limited endpoint — no session required.
+    app.use("/api/assistant", createAssistantRouter());
 
     app.use(express.json());
 
