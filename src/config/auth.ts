@@ -1,6 +1,7 @@
 
 import { betterAuth } from "better-auth";
 import { mongodbAdapter } from "@better-auth/mongo-adapter";
+import { jwt } from "better-auth/plugins";
 import { client, getDB } from "./database.js";
 
 const secret = process.env.BETTER_AUTH_SECRET;
@@ -14,6 +15,27 @@ if (!baseURL) {
   throw new Error("BETTER_AUTH_URL is missing from environment variables.");
 }
 
+const normalizedBaseURL = baseURL.trim().replace(/\/+$/, "");
+
+/** Canonical JWT issuer and audience claims shared by issuance and verification. */
+export const JWT_ISSUER = normalizedBaseURL;
+export const JWT_AUDIENCE = normalizedBaseURL;
+
+function buildTrustedOrigins(): string[] {
+  const candidates = [process.env.CLIENT_URL, "http://localhost:3000"];
+  const origins = new Set<string>();
+
+  for (const candidate of candidates) {
+    if (typeof candidate !== "string") continue;
+    const normalized = candidate.trim().replace(/\/+$/, "");
+    if (normalized.length > 0) {
+      origins.add(normalized);
+    }
+  }
+
+  return Array.from(origins);
+}
+
 export const auth = betterAuth({
   database: mongodbAdapter(getDB(), {
     client,
@@ -21,13 +43,23 @@ export const auth = betterAuth({
 
   secret,
 
-  baseURL,
+  baseURL: normalizedBaseURL,
 
-  trustedOrigins: ["http://localhost:3000"],
+  trustedOrigins: buildTrustedOrigins(),
 
   emailAndPassword: {
     enabled: true,
   },
+
+  plugins: [
+    jwt({
+      jwt: {
+        issuer: JWT_ISSUER,
+        audience: JWT_AUDIENCE,
+        expirationTime: "15m",
+      },
+    }),
+  ],
 
   user: {
     additionalFields: {
