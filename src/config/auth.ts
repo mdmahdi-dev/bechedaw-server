@@ -3,6 +3,7 @@ import { betterAuth } from "better-auth";
 import { mongodbAdapter } from "@better-auth/mongo-adapter";
 import { jwt } from "better-auth/plugins";
 import { client, getDB } from "./database.js";
+import { resolveSessionCookieAttributes } from "./session-cookie.js";
 
 const secret = process.env.BETTER_AUTH_SECRET;
 const baseURL = process.env.BETTER_AUTH_URL;
@@ -36,6 +37,18 @@ function buildTrustedOrigins(): string[] {
   return Array.from(origins);
 }
 
+/**
+ * `SameSite=None; Secure` when the frontend and the API are on different
+ * sites (production: vercel.app → onrender.com), so the session cookie is
+ * stored and sent back on cross-site `credentials: "include"` requests.
+ * Same-site deployments keep Better Auth's `Lax` default. See
+ * `session-cookie.ts` for the reasoning.
+ */
+const sessionCookieAttributes = resolveSessionCookieAttributes(
+  normalizedBaseURL,
+  process.env.CLIENT_URL
+);
+
 export const auth = betterAuth({
   database: mongodbAdapter(getDB(), {
     client,
@@ -46,6 +59,14 @@ export const auth = betterAuth({
   baseURL: normalizedBaseURL,
 
   trustedOrigins: buildTrustedOrigins(),
+
+  ...(sessionCookieAttributes
+    ? {
+        advanced: {
+          defaultCookieAttributes: sessionCookieAttributes,
+        },
+      }
+    : {}),
 
   emailAndPassword: {
     enabled: true,
