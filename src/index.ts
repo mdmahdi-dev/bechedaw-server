@@ -28,40 +28,55 @@ async function startServer(): Promise<void> {
 
     const { auth } = await import("./config/auth.js");
     const { toNodeHandler } = await import("better-auth/node");
+
     const { createUserRouter } = await import("./routes/user.routes.js");
     const { createAdminRouter } = await import("./routes/admin.routes.js");
     const { createSellerApplicationRouter } = await import(
       "./routes/seller-application.routes.js"
     );
-    const { ensureSellerApplicationIndexes } = await import(
-      "./services/seller-application.service.js"
-    );
     const { createListingRouter } = await import("./routes/listing.routes.js");
-    const { ensureListingIndexes } = await import(
-      "./services/listing.service.js"
-    );
+    const { createOrderRouter } = await import("./routes/order.routes.js");
     const { createAssistantRouter } = await import(
       "./routes/assistant.routes.js"
     );
+    const { createStripeWebhookRouter } = await import(
+      "./routes/stripe-webhook.routes.js"
+    );
 
-    // Required for the unique partial index that blocks duplicate pending
-    // applications. A throw here aborts startup (see the catch below).
+    const { ensureSellerApplicationIndexes } = await import(
+      "./services/seller-application.service.js"
+    );
+    const { ensureListingIndexes } = await import(
+      "./services/listing.service.js"
+    );
+    const { ensureOrderIndexes } = await import(
+      "./services/order.service.js"
+    );
+    const { ensureStripeWebhookIndexes } = await import(
+      "./services/stripe-webhook.service.js"
+    );
+
+    // Initialize required database indexes before accepting requests.
     await ensureSellerApplicationIndexes();
-
-    // Required for the browse/moderation indexes behind the listing API.
-    // A throw here also aborts startup.
     await ensureListingIndexes();
+    await ensureOrderIndexes();
+    await ensureStripeWebhookIndexes();
 
     // Better Auth must be mounted before express.json().
     app.all("/api/auth/*splat", toNodeHandler(auth));
 
-    // The AI assistant is mounted before the app-level express.json() so it
-    // owns its body parsing: malformed or oversized JSON then fails inside
-    // the router and is answered with this API's JSON error contract rather
-    // than Express' default HTML error page (which can leak stack traces).
-    // It is a public, rate-limited endpoint — no session required.
+    // Public, rate-limited AI assistant endpoint.
     app.use("/api/assistant", createAssistantRouter());
 
+    // Stripe requires the original raw request body for signature verification.
+    // This must be mounted before the application-wide JSON parser.
+    app.use(
+      "/api/webhooks/stripe",
+      express.raw({ type: "application/json" }),
+      createStripeWebhookRouter()
+    );
+
+    // Parse JSON bodies for the remaining API routes.
     app.use(express.json());
 
     app.get("/", (_req, res) => {
@@ -78,18 +93,23 @@ async function startServer(): Promise<void> {
       });
     });
 
-    // Authenticated user routes (e.g. GET /api/users/me).
+    // Authenticated user routes.
     app.use("/api/users", createUserRouter(auth));
 
-    // Admin-only dashboard statistics (GET /api/admin/stats).
+    // Admin dashboard and management routes.
     app.use("/api/admin", createAdminRouter(auth));
 
-    // Seller applications: applicants submit/track, admins review.
-    app.use("/api/seller-applications", createSellerApplicationRouter(auth));
+    // Seller application routes.
+    app.use(
+      "/api/seller-applications",
+      createSellerApplicationRouter(auth)
+    );
 
-    // Listings: sellers manage their own, admins moderate, public browses
-    // approved only.
+    // Listing management and browsing routes.
     app.use("/api/listings", createListingRouter(auth));
+
+    // Buyer order routes.
+    app.use("/api/orders", createOrderRouter(auth));
 
     app.listen(PORT, () => {
       console.log(`Bechedaw server running on port ${PORT}`);
