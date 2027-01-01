@@ -100,6 +100,25 @@ export type Order = Omit<OrderDocument, "_id" | "activeListingId"> & {
   id: string;
 };
 
+export type SellerOrder = Order & {
+  buyer: {
+    name: string;
+    email: string;
+  };
+};
+
+export type SellerSalesSummary = {
+  totalListings: number;
+  totalOrders: number;
+  totalRevenueCents: number;
+  pendingShipments: number;
+};
+
+export type SellerSalesResult = {
+  orders: SellerOrder[];
+  summary: SellerSalesSummary;
+};
+
 /**
  * Whitelisted, already-validated payload for creating an order.
  *

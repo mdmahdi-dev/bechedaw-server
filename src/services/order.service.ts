@@ -11,10 +11,12 @@ import {
   type OrderDocument,
   type OrderListQuery,
   type OrderStatus,
+  type SellerSalesResult,
 } from "../types/order.js";
 
 const ORDER_COLLECTION = "order";
 const LISTING_COLLECTION = "listing";
+const USER_COLLECTION = "user";
 
 /** 24 hex chars — stricter than `ObjectId.isValid`, which also accepts 12-byte strings. */
 const OBJECT_ID_PATTERN = /^[0-9a-fA-F]{24}$/;
@@ -394,6 +396,169 @@ export async function listMyOrders(
     .toArray();
 
   return documents.map((document) => toApi(document));
+}
+
+type BuyerDocument = {
+  _id: ObjectId;
+  name?: unknown;
+  email?: unknown;
+};
+
+type SellerOrderStatusTotals = {
+  _id: OrderStatus;
+  count: number;
+  amountCents: number;
+};
+
+function parseSellerSalesQuery(query: unknown): Pick<OrderListQuery, "limit" | "skip"> {
+  const source = isRecord(query) ? query : {};
+  return {
+    limit: parseLimit(source.limit),
+    skip: parseNonNegativeInt(source.skip, "skip", MAX_SKIP),
+  };
+}
+
+/**
+ * Seller sales are scoped only by the verified session. The request may
+ * provide pagination, but never an identity filter.
+ */
+export async function listSellerSales(
+  session: AuthSession,
+  query: unknown
+): Promise<SellerSalesResult> {
+  if (session.user.role !== "seller") {
+    throw new OrderError(403, "Seller access required.");
+  }
+
+  const { limit, skip } = parseSellerSalesQuery(query);
+  const sellerId = session.user.id;
+  const orderCollection = getOrderCollection();
+
+  const [documents, statusTotals, totalListings] = await Promise.all([
+    orderCollection
+      .find({ sellerId })
+      .sort(LIST_SORT)
+      .skip(skip)
+      .limit(limit)
+      .toArray(),
+    orderCollection
+      .aggregate<SellerOrderStatusTotals>([
+        { $match: { sellerId } },
+        {
+          $group: {
+            _id: "$status",
+            count: { $sum: 1 },
+            amountCents: { $sum: "$amountCents" },
+          },
+        },
+      ])
+      .toArray(),
+    getListingCollection().countDocuments({ sellerId }),
+  ]);
+
+  const buyerIds = [
+    ...new Set(
+      documents
+        .map((document) => document.buyerId)
+        .filter((buyerId) => OBJECT_ID_PATTERN.test(buyerId))
+    ),
+  ];
+  const buyerDocuments =
+    buyerIds.length === 0
+      ? []
+      : await getDB()
+          .collection<BuyerDocument>(USER_COLLECTION)
+          .find(
+            { _id: { $in: buyerIds.map((buyerId) => new ObjectId(buyerId)) } },
+            { projection: { name: 1, email: 1 } }
+          )
+          .toArray();
+  const buyersById = new Map(
+    buyerDocuments.map((buyer) => [buyer._id.toHexString(), buyer])
+  );
+
+  const summary = statusTotals.reduce(
+    (totals, row) => {
+      totals.totalOrders += row.count;
+      if (row._id === "paid") {
+        totals.pendingShipments += row.count;
+      }
+      if (row._id === "paid" || row._id === "shipped" || row._id === "delivered") {
+        totals.totalRevenueCents += row.amountCents;
+      }
+      return totals;
+    },
+    {
+      totalListings,
+      totalOrders: 0,
+      totalRevenueCents: 0,
+      pendingShipments: 0,
+    }
+  );
+
+  return {
+    orders: documents.map((document) => {
+      const buyer = buyersById.get(document.buyerId);
+      return {
+        ...toApi(document),
+        buyer: {
+          name: typeof buyer?.name === "string" ? buyer.name : "Buyer unavailable",
+          email: typeof buyer?.email === "string" ? buyer.email : "",
+        },
+      };
+    }),
+    summary,
+  };
+}
+
+function parseSellerStatusInput(body: unknown): "shipped" | "delivered" {
+  const source = asBody(body);
+  if (
+    Object.keys(source).length !== 1 ||
+    !Object.prototype.hasOwnProperty.call(source, "status")
+  ) {
+    throw new OrderError(400, "Only the order status may be updated.");
+  }
+  if (source.status !== "shipped" && source.status !== "delivered") {
+    throw new OrderError(400, "status must be shipped or delivered.");
+  }
+  return source.status;
+}
+
+/** Applies only the two allowed seller fulfillment transitions. */
+export async function updateSellerOrderStatus(
+  session: AuthSession,
+  rawId: unknown,
+  body: unknown
+): Promise<Order> {
+  if (session.user.role !== "seller") {
+    throw new OrderError(403, "Seller access required.");
+  }
+
+  const objectId = parseObjectId(rawId, "order");
+  const nextStatus = parseSellerStatusInput(body);
+  const previousStatus = nextStatus === "shipped" ? "paid" : "shipped";
+  const sellerId = session.user.id;
+  const orders = getOrderCollection();
+
+  const result = await orders.updateOne(
+    { _id: objectId, sellerId, status: previousStatus },
+    { $set: { status: nextStatus, updatedAt: new Date() } }
+  );
+
+  if (result.matchedCount !== 1) {
+    const ownedOrder = await orders.findOne({ _id: objectId, sellerId });
+    if (!ownedOrder) {
+      throw new OrderError(404, "Order not found.");
+    }
+    throw new OrderError(409, `Order cannot be marked ${nextStatus}.`);
+  }
+
+  const updatedOrder = await orders.findOne({ _id: objectId, sellerId });
+  if (!updatedOrder) {
+    throw new OrderError(404, "Order not found.");
+  }
+  return toApi(updatedOrder);
 }
 
 /**

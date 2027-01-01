@@ -2,10 +2,15 @@
 import { ObjectId } from "mongodb";
 import type Stripe from "stripe";
 import { getDB } from "../config/database.js";
-import type { OrderDocument } from "../types/order.js";
+import type { OrderDocument, OrderStatus } from "../types/order.js";
 
 const ORDER_COLLECTION = "order";
 const WEBHOOK_EVENT_COLLECTION = "stripeWebhookEvent";
+const PAID_ORDER_STATUSES: ReadonlySet<OrderStatus> = new Set([
+    "paid",
+    "shipped",
+    "delivered",
+]);
 
 type StripeWebhookEventDocument = {
     eventId: string;
@@ -83,7 +88,7 @@ async function handleCheckoutCompleted(
             stripeSessionId: session.id,
         });
 
-        if (latestOrder?.status !== "paid") {
+        if (!latestOrder || !PAID_ORDER_STATUSES.has(latestOrder.status)) {
             throw new Error(
                 "Payment succeeded, but the order could not transition to paid status."
             );

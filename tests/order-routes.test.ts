@@ -112,6 +112,17 @@ function seedListing(db: FakeDb, overrides: FakeDocument = {}): FakeDocument {
   return listing;
 }
 
+function seedUser(db: FakeDb, userId: string, name: string, email: string): FakeDocument {
+  const user: FakeDocument = {
+    _id: new ObjectId(userId),
+    name,
+    email,
+    password: "must-not-be-returned",
+  };
+  db.collection("user").docs.push(user);
+  return user;
+}
+
 function seedOrder(db: FakeDb, overrides: FakeDocument = {}): FakeDocument {
   const order: FakeDocument = {
     _id: new ObjectId(ORDER_ID),
@@ -150,12 +161,17 @@ function createApp(): Express {
 /** Builds an order request; a `null` user sends no identity header. */
 function orderRequest(
   app: Express,
-  method: "post" | "get",
+  method: "post" | "get" | "patch",
   path: string,
   userId: string | null,
   role = "buyer"
 ) {
-  const req = method === "post" ? request(app).post(path) : request(app).get(path);
+  const req =
+    method === "post"
+      ? request(app).post(path)
+      : method === "patch"
+        ? request(app).patch(path)
+        : request(app).get(path);
   if (userId !== null) {
     req.set("X-Test-User-Id", userId).set("X-Test-User-Role", role);
   }
@@ -429,6 +445,235 @@ describe("GET /api/orders/mine", () => {
 
     expect(res.status).toBe(401);
     expect(res.body.success).toBe(false);
+  });
+});
+
+/* ------------------------------------------------------------------ *
+ * GET /api/orders/sales
+ * ------------------------------------------------------------------ */
+
+describe("GET /api/orders/sales", () => {
+  it("returns only the session seller's orders, buyer details, and complete summary", async () => {
+    const db = getFakeDb();
+    seedUser(db, BUYER_A, "Buyer A", "buyer-a@example.test");
+    seedUser(db, BUYER_B, "Buyer B", "buyer-b@example.test");
+    seedOrder(db, {
+      _id: new ObjectId("656f00000000000000000201"),
+      status: "paid",
+      amountCents: 12000,
+      createdAt: new Date("2026-12-10T00:00:00.000Z"),
+    });
+    seedOrder(db, {
+      _id: new ObjectId("656f00000000000000000202"),
+      buyerId: BUYER_B,
+      listingId: OTHER_LISTING_ID,
+      status: "shipped",
+      amountCents: 4500,
+      createdAt: new Date("2026-12-17T00:00:00.000Z"),
+    });
+    seedOrder(db, {
+      _id: new ObjectId("656f00000000000000000203"),
+      status: "pending",
+      amountCents: 9000,
+      createdAt: new Date("2026-12-14T00:00:00.000Z"),
+    });
+    seedOrder(db, {
+      _id: new ObjectId("656f00000000000000000204"),
+      status: "refunded",
+      amountCents: 7000,
+      createdAt: new Date("2026-12-16T00:00:00.000Z"),
+    });
+    seedOrder(db, {
+      _id: new ObjectId("656f00000000000000000205"),
+      sellerId: BUYER_B,
+      buyerId: BUYER_B,
+      status: "paid",
+      amountCents: 99000,
+    });
+
+    const res = await orderRequest(
+      createApp(),
+      "get",
+      `/api/orders/sales?sellerId=${BUYER_B}&limit=2`,
+      SELLER_ID,
+      "seller"
+    );
+
+    expect(res.status).toBe(200);
+    expect(res.body.orders).toHaveLength(2);
+    expect(res.body.orders.map((order: { id: string }) => order.id)).toEqual([
+      "656f00000000000000000202",
+      "656f00000000000000000204",
+    ]);
+    expect(res.body.orders[0].buyer).toEqual({
+      name: "Buyer B",
+      email: "buyer-b@example.test",
+    });
+    expect(res.body.orders[0].buyer).not.toHaveProperty("password");
+    expect(res.body.orders.every((order: { sellerId: string }) => order.sellerId === SELLER_ID))
+      .toBe(true);
+    expect(res.body.summary).toEqual({
+      totalListings: 1,
+      totalOrders: 4,
+      totalRevenueCents: 16500,
+      pendingShipments: 1,
+    });
+
+    const secondPage = await orderRequest(
+      createApp(),
+      "get",
+      "/api/orders/sales?limit=2&skip=2",
+      SELLER_ID,
+      "seller"
+    );
+    expect(secondPage.body.orders).toHaveLength(2);
+    expect(secondPage.body.orders.map((order: { status: string }) => order.status)).toEqual([
+      "pending",
+      "paid",
+    ]);
+  });
+
+  it("rejects unauthenticated and non-seller requests", async () => {
+    const app = createApp();
+
+    expect((await orderRequest(app, "get", "/api/orders/sales", null)).status).toBe(401);
+    expect((await orderRequest(app, "get", "/api/orders/sales", BUYER_A)).status).toBe(403);
+    expect((await orderRequest(app, "get", "/api/orders/sales", ADMIN_ID, "admin")).status).toBe(403);
+  });
+});
+
+/* ------------------------------------------------------------------ *
+ * PATCH /api/orders/:id/status
+ * ------------------------------------------------------------------ */
+
+describe("PATCH /api/orders/:id/status", () => {
+  it("allows only paid → shipped → delivered", async () => {
+    const db = getFakeDb();
+    seedOrder(db, { status: "paid", paidAt: new Date("2026-12-10T00:00:00.000Z") });
+
+    const shipped = await orderRequest(
+      createApp(),
+      "patch",
+      `/api/orders/${ORDER_ID}/status`,
+      SELLER_ID,
+      "seller"
+    ).send({ status: "shipped" });
+    expect(shipped.status).toBe(200);
+    expect(shipped.body.order.status).toBe("shipped");
+
+    const delivered = await orderRequest(
+      createApp(),
+      "patch",
+      `/api/orders/${ORDER_ID}/status`,
+      SELLER_ID,
+      "seller"
+    ).send({ status: "delivered" });
+    expect(delivered.status).toBe(200);
+    expect(delivered.body.order.status).toBe("delivered");
+    expect(db.collection("order").docs[0].status).toBe("delivered");
+  });
+
+  it("does not ship unpaid orders or allow skipped, repeated, or backward transitions", async () => {
+    seedOrder(getFakeDb(), { status: "pending" });
+
+    const unpaid = await orderRequest(
+      createApp(),
+      "patch",
+      `/api/orders/${ORDER_ID}/status`,
+      SELLER_ID,
+      "seller"
+    ).send({ status: "shipped" });
+    expect(unpaid.status).toBe(409);
+
+    const skipped = await orderRequest(
+      createApp(),
+      "patch",
+      `/api/orders/${ORDER_ID}/status`,
+      SELLER_ID,
+      "seller"
+    ).send({ status: "delivered" });
+    expect(skipped.status).toBe(409);
+
+    const paid = getFakeDb().collection("order").docs[0];
+    paid.status = "shipped";
+    const repeated = await orderRequest(
+      createApp(),
+      "patch",
+      `/api/orders/${ORDER_ID}/status`,
+      SELLER_ID,
+      "seller"
+    ).send({ status: "shipped" });
+    expect(repeated.status).toBe(409);
+  });
+
+  it("rejects sellerId, paymentStatus, and payment-state changes in the request body", async () => {
+    seedOrder(getFakeDb(), { status: "paid" });
+    const app = createApp();
+
+    for (const body of [
+      { status: "shipped", sellerId: BUYER_B },
+      { status: "shipped", paymentStatus: "paid" },
+      { status: "paid" },
+    ]) {
+      const res = await orderRequest(
+        app,
+        "patch",
+        `/api/orders/${ORDER_ID}/status`,
+        SELLER_ID,
+        "seller"
+      ).send(body);
+      expect(res.status).toBe(400);
+    }
+
+    expect(getFakeDb().collection("order").docs[0].status).toBe("paid");
+  });
+
+  it("hides another seller's order and rejects buyer/admin mutation", async () => {
+    seedOrder(getFakeDb(), { status: "paid" });
+    const app = createApp();
+
+    const foreignOrder = await orderRequest(
+      app,
+      "patch",
+      `/api/orders/${ORDER_ID}/status`,
+      BUYER_B,
+      "seller"
+    ).send({ status: "shipped" });
+    const buyer = await orderRequest(
+      app,
+      "patch",
+      `/api/orders/${ORDER_ID}/status`,
+      BUYER_A,
+      "buyer"
+    ).send({ status: "shipped" });
+    const admin = await orderRequest(
+      app,
+      "patch",
+      `/api/orders/${ORDER_ID}/status`,
+      ADMIN_ID,
+      "admin"
+    ).send({ status: "shipped" });
+
+    expect(foreignOrder.status).toBe(404);
+    expect(buyer.status).toBe(403);
+    expect(admin.status).toBe(403);
+  });
+
+  it("allows only one concurrent fulfillment transition", async () => {
+    seedOrder(getFakeDb(), { status: "paid" });
+    const app = createApp();
+    const update = () =>
+      orderRequest(
+        app,
+        "patch",
+        `/api/orders/${ORDER_ID}/status`,
+        SELLER_ID,
+        "seller"
+      ).send({ status: "shipped" });
+
+    const responses = await Promise.all([update(), update()]);
+    expect(responses.map((response) => response.status).sort()).toEqual([200, 409]);
+    expect(getFakeDb().collection("order").docs[0].status).toBe("shipped");
   });
 });
 

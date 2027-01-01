@@ -3,12 +3,15 @@ import { Router } from "express";
 import type { NextFunction, Request, RequestHandler, Response } from "express";
 import type { auth } from "../config/auth.js";
 import { requireAuth } from "../middlewares/require-auth.js";
+import { requireRole } from "../middlewares/require-role.js";
 import { createOrderCheckout } from "../services/stripe-checkout.service.js";
 import {
   OrderError,
   createOrder,
   getOrderById,
   listMyOrders,
+  listSellerSales,
+  updateSellerOrderStatus,
 } from "../services/order.service.js";
 import type { AuthSession } from "../types/express.js";
 
@@ -38,6 +41,7 @@ function withSession(handler: AuthedHandler): RequestHandler {
 export function createOrderRouter(authInstance: typeof auth): Router {
   const router = Router();
   const authenticated = requireAuth(authInstance);
+  const sellerOnly = requireRole("seller");
 
   /* ---------------- Buyer ---------------- */
 
@@ -56,6 +60,26 @@ export function createOrderRouter(authInstance: typeof auth): Router {
     withSession(async (req, res, session) => {
       const orders = await listMyOrders(session, req.query);
       res.status(200).json({ success: true, orders });
+    })
+  );
+
+  router.get(
+    "/sales",
+    authenticated,
+    sellerOnly,
+    withSession(async (req, res, session) => {
+      const result = await listSellerSales(session, req.query);
+      res.status(200).json({ success: true, ...result });
+    })
+  );
+
+  router.patch(
+    "/:id/status",
+    authenticated,
+    sellerOnly,
+    withSession(async (req, res, session) => {
+      const order = await updateSellerOrderStatus(session, req.params.id, req.body);
+      res.status(200).json({ success: true, order });
     })
   );
 
